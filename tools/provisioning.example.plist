@@ -39,6 +39,11 @@
                       starves the unit
     casterPass        caster password (shared); never logged
 
+  deploy_games.sh refuses to push a file that gives one casterUser to
+  several assemblies (single-session accounts) and warns about entries with
+  casterHost, casterMount or casterUser missing. The real file holds the
+  password: keep it outside the repo.
+
   Deprecated aliases, still applied (with a log notice): deviceId -> unitId,
   headtrackerId -> assemblyId.
 -->
@@ -58,6 +63,8 @@
 		<string>rwatest.rwa</string>
 		<key>casterHost</key>
 		<string>caster.example.net</string>
+		<key>casterPort</key>
+		<string>2101</string>
 		<key>casterMount</key>
 		<string>YOUR_MOUNT_POINT</string>
 		<key>casterUser</key>

@@ -32,6 +32,12 @@
 #                   Documents/player-settings.plist and applied to the app's
 #                   settings at next launch (ProvisioningLoader). See
 #                   provisioning.example.plist for the format.
+#                   The file is checked fleet-wide first: incomplete NTRIP
+#                   caster settings warn, a malformed casterPort or one
+#                   casterUser on several assemblies (the accounts are
+#                   single-session) aborts before anything is pushed. Since
+#                   it holds the caster password, keep it out of git; the
+#                   password is never printed.
 #
 # Phones must be unlocked while deploying (devicectl mounts the developer disk
 # image first; a locked phone fails with CoreDeviceError 12040).
@@ -70,7 +76,98 @@ if [ -n "$PMD3_BIN" ]; then
     fi
 fi
 
-usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+
+# check_settings <plist>: fleet-wide sanity checks the app cannot do itself,
+# run over every entry before anything is pushed. Mostly the NTRIP caster
+# keys (ADR-001): the app starts its client only with host, mount point and
+# username set, and a caster account is single-session, so one username on
+# two assemblies starves one of them. Errors abort, warnings don't. Never
+# prints casterPass.
+check_settings() {
+    python3 - "$1" <<'PY'
+import plistlib, sys
+import xml.etree.ElementTree as ET
+
+path = sys.argv[1]
+errors, warnings = [], []
+
+# plistlib keeps the last of duplicate keys silently; look at the raw file.
+try:
+    top = ET.parse(path).getroot().find("dict")
+    seen = set()
+    for key in (top.findall("key") if top is not None else []):
+        if key.text in seen:
+            warnings.append(f"{key.text}: duplicate entry, only the last one is pushed")
+        seen.add(key.text)
+except ET.ParseError:
+    pass  # binary plist; plutil -lint already vouched for it
+
+with open(path, "rb") as f:
+    settings = plistlib.load(f)
+if not isinstance(settings, dict):
+    sys.exit(f"error: settings file '{path}' is not a dictionary keyed by UDID")
+
+CASTER = ("casterHost", "casterPort", "casterMount", "casterUser", "casterPass")
+users = {}  # casterUser -> {assembly: [udid, ...]}
+for udid, entry in settings.items():
+    if not isinstance(entry, dict):
+        errors.append(f"{udid}: entry is not a dictionary")
+        continue
+    label = entry.get("unitId") or entry.get("deviceId") or udid
+    if not any(k in entry for k in CASTER):
+        continue
+    for k in ("casterHost", "casterMount", "casterUser", "casterPass"):
+        if k in entry and not isinstance(entry[k], str):
+            errors.append(f"{label}: {k} must be a string")
+    port = entry.get("casterPort")
+    if port is not None and not isinstance(port, bool):
+        text = str(port).strip()
+        if text and not (text.isdigit() and 0 < int(text) < 65536):
+            errors.append(f"{label}: casterPort '{port}' is not a port number")
+    missing = [k for k in ("casterHost", "casterMount", "casterUser")
+               if not str(entry.get(k, "")).strip().lstrip("/")]
+    if missing:
+        warnings.append(f"{label}: caster settings without {', '.join(missing)}; "
+                        "the NTRIP client stays off unless the phone already has them")
+    user = str(entry.get("casterUser", "")).strip()
+    if user:
+        # The session runs while the phone is connected to an RTK assembly,
+        # so the account follows the assembly: two phones sharing one
+        # (a stand-in phone, say) may share its username.
+        assembly = (entry.get("assemblyId") or entry.get("headtrackerId")
+                    or entry.get("unitId") or entry.get("deviceId") or udid)
+        users.setdefault(user, {}).setdefault(assembly, []).append(label)
+
+for user, assemblies in users.items():
+    if len(assemblies) > 1:
+        who = "; ".join(f"{a} ({', '.join(labels)})" for a, labels in assemblies.items())
+        errors.append(f"casterUser '{user}' is used for several assemblies: {who}. "
+                      "Caster accounts are single-session, give each unit its own")
+
+for w in warnings:
+    print(f"warning: {w}", file=sys.stderr)
+for e in errors:
+    print(f"error: {e}", file=sys.stderr)
+sys.exit(1 if errors else 0)
+PY
+}
+
+# caster_summary <entry-plist>: " (caster: user @ host:port/mount)" for the
+# log line of a pushed entry, empty when it carries no caster keys; "?" marks
+# a key the entry leaves as it is on the phone. Never the password, only
+# whether one is set.
+caster_summary() {
+    local user host port mount pass=""
+    user=$(plutil -extract casterUser raw -o - "$1" 2>/dev/null) || user=""
+    host=$(plutil -extract casterHost raw -o - "$1" 2>/dev/null) || host=""
+    port=$(plutil -extract casterPort raw -o - "$1" 2>/dev/null) || port=""
+    mount=$(plutil -extract casterMount raw -o - "$1" 2>/dev/null) || mount=""
+    mount=${mount#/}
+    plutil -extract casterPass raw -o - "$1" >/dev/null 2>&1 && pass=", password set"
+    [ -n "$user$host$port$mount$pass" ] || return 0
+    printf ' (caster: %s @ %s:%s/%s%s)' "${user:-?}" "${host:-?}" "${port:-2101}" "${mount:-?}" "$pass"
+}
 
 include_network=false
 dry_run=false
@@ -103,6 +200,7 @@ else
 fi
 if [ -n "$settings_plist" ]; then
     plutil -lint "$settings_plist" >/dev/null || { echo "error: settings file '$settings_plist' is not a valid plist" >&2; exit 1; }
+    check_settings "$settings_plist" || exit 1
 fi
 
 workdir=$(mktemp -d /tmp/deploy_games.XXXXXX)
@@ -200,7 +298,7 @@ if [ $# -gt 0 ]; then
     # phones get the afc tool), otherwise hand the name through to devicectl.
     for dev in "$@"; do
         found=""
-        for entry in "${discovered[@]}"; do
+        for entry in ${discovered[@]+"${discovered[@]}"}; do
             udid=${entry%%	*}
             name=$(printf '%s' "$entry" | cut -f2)
             if [ "$dev" = "$udid" ] || [ "$dev" = "$name" ]; then
@@ -310,10 +408,10 @@ for entry in "${devices[@]}"; do
         if ! plutil -extract "$udid" xml1 -o "$entry" "$settings_plist" >/dev/null 2>&1; then
             echo "warning: no settings entry for '$name' ($udid) in $settings_plist, skipping settings push" >&2
         elif $dry_run; then
-            echo "[dry run] settings entry $udid -> $name Documents/player-settings.plist"
+            echo "[dry run] settings entry $udid -> $name Documents/player-settings.plist$(caster_summary "$entry")"
             settings_pushed=$((settings_pushed + 1))
         else
-            echo "==> settings -> $name"
+            echo "==> settings -> $name$(caster_summary "$entry")"
             push "$tool" "$udid" "$name" "$entry" "Documents/player-settings.plist"
             settings_pushed=$((settings_pushed + 1))
         fi

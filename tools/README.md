@@ -2,8 +2,8 @@
 
 Scripts for setting up the kiosk phones from a laptop over USB: pushing game
 folders into RWA Player's Documents directory, and provisioning each phone's
-operator settings (identity, GPS source, default game, ...) without touching the
-Settings tab on the device.
+operator settings (identity, GPS source, default game, NTRIP caster credentials,
+...) without touching the Settings tab on the device.
 
 | File | Role |
 | --- | --- |
@@ -130,6 +130,52 @@ written as plist `<true/>`/`<false/>` or strings.
 See [`provisioning.example.plist`](./provisioning.example.plist) for a complete
 annotated example, including the stand-in-assembly case.
 
+### NTRIP caster credentials
+
+Since rtk-rover 0.48.0 (ADR-001) the phone is the NTRIP client, so the caster
+credentials the firmware used to embed are provisioned here, as the `caster*`
+keys of each phone's entry. The fleet's record of those values is in the
+rtk-headtracker repository `tools/fleet-secrets.ini` (gitignored), which maps
+onto the plist like this:
+
+| `fleet-secrets.ini` | plist key | Scope |
+| --- | --- | --- |
+| `[caster] host` | `casterHost` | same in every entry |
+| `[caster] port` | `casterPort` | same in every entry (or omit for 2101) |
+| `[caster] mount` | `casterMount` | same in every entry |
+| `[caster] pass` | `casterPass` | same in every entry |
+| `[rwa-hs-N] caster_user` | `casterUser` | the entry whose phone connects to assembly `rwa-hs-N` |
+
+A per-assembly `caster_host` / `caster_port` / ... in the ini overrides the
+shared value for that entry. When the ini changes, update the plist by hand
+and re-provision (settings-only run, below).
+
+The username follows the **assembly**, not the phone: the app runs its client
+only while it is connected to an RTK assembly, so a stand-in phone set up
+with `assemblyId = rwa-hs-2` gets `rwa-hs-2`'s username. Entries for phones
+with a plain RWAHT headtracker (no corrections characteristic) need no caster
+keys.
+
+Before pushing changes, `deploy_games.sh -s` checks the whole file:
+
+- **error** (nothing is pushed): a `casterUser` shared by entries for
+  different assemblies: the accounts are single-session, so the second
+  client would starve the first unit; a `casterPort` that is not a port
+  number; a caster value that is not a string.
+- **warning**: an entry with some caster keys but no `casterHost`,
+  `casterMount` or `casterUser`: the app keeps its client off unless the
+  phone already has the missing ones; a UDID that appears twice (only the
+  last entry counts).
+
+The log line of each pushed entry shows `user @ host:port/mount` and whether
+a password is set, never the password itself.
+
+Handle the settings file as a secret: it holds the caster password, so keep
+it outside the repo (it is not gitignored inside it). On the phone the pushed
+`Documents/player-settings.plist` stays readable through the Files app and
+Finder's file sharing, like the rest of Documents — acceptable for the kiosk
+phones we own, but don't provision a phone you hand out.
+
 ### Provisioning without deploying games
 
 Games and settings are pushed independently, so re-provisioning a batch of
@@ -166,11 +212,14 @@ to which phone without copying anything.
 ### Typical workflow for a batch of units
 
 1. Copy `provisioning.example.plist`, add one entry per phone keyed by UDID
-   (the real settings file lives outside the repo, it maps physical hardware
-   and doesn't belong in git).
+   (the real settings file lives outside the repo, it maps physical hardware,
+   holds the caster password and doesn't belong in git). Fill in the caster
+   keys from `fleet-secrets.ini`, see
+   [NTRIP caster credentials](#ntrip-caster-credentials).
 2. Connect the phones over USB, unlock them.
 3. Dry-run: `./deploy_games.sh -n -s settings.plist <games-folder>`, check
-   every phone gets the games and a settings entry.
+   every phone gets the games and a settings entry with its own caster user,
+   and that the settings check reports no warnings.
 4. Run it without `-n`.
 5. Relaunch RWA Player on each phone: it rescans Documents for games and
    applies the pushed settings.

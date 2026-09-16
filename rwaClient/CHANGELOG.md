@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`deploy_games.sh -s` checks the settings file before pushing**, mainly the
+  NTRIP caster keys now that the phones are provisioned with the caster
+  credentials. It refuses a file that gives one `casterUser` to
+  entries for different assemblies (the accounts are single-session; the
+  username follows the assembly, so a stand-in phone may share its assembly's)
+  or carries a malformed `casterPort`, and warns about entries with caster keys
+  but no host, mount point or username (the app keeps its client off) and
+  about UDIDs listed twice (the last one silently wins). Each pushed entry's log
+  line shows `user @ host:port/mount`, never the password. `tools/README.md`
+  documents how `fleet-secrets.ini` maps onto the plist keys.
+
+### Fixed
+
+- `deploy_games.sh` no longer aborts with "unbound variable" (bash 3.2) when
+  devices are named explicitly and none is discovered.
+
 ## [1.4.0] - 2026-09-12
 
 ADR-001: BLE is the assembly's only radio and RWA Player is the NTRIP
