@@ -1,12 +1,14 @@
 import Foundation
 import CoreLocation
-import os.log
+import os.signpost
 
 let RWA_MAXNUMBEROFPATCHERS = 30
 let RWA_MAXNUMBEROFSTEREOPATCHERS = 15;
 let RWA_MAXNUMBEROF5CHANNELPATCHERS = 4;
-let RWA_MAXNUMBEROFDYNAMICPATCHERS = 50
+let RWA_MAXNUMBEROFDYNAMICPATCHERS = 50 // currently not in use
 
+// defined as samples/ms
+// careful: RWA Creator defines it as samples/s (48000)
 var sampleRate = 48.0
 
 var activeLoop = 0
@@ -39,15 +41,37 @@ class RwaGameLoop:NSObject, PdListener
     var stereoOut:UnsafeMutableRawPointer?
     var isRunning = false
     var assetFolder:String = String();
+
+    // Patchers of superseded background-asset instances, still fading out after "-end";
+    // released when their "<tag>-playfinished" arrives (see startBackgroundState / receiveBang).
+    // Mirror of RwaRuntime::assetsPendingRelease in the Creator.
+    var assetsPendingRelease:[RwaEntity.AssetMapItem] = []
+
+    // Source of the "<tag>-seed" init value (see sendInitValues2pd).
+    // Defaults to the platform RNG; Intentionally not mirrored value-for-value
+    // with the Creator (RwaRuntime::seedSource): each engine draws its own.
+    var seedSource: () -> UInt32 = { UInt32.random(in: 0...UInt32.max) }
+
+    let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "RWA Player", category: "Game Loop")
     
     override init()
     {
         stereoOut = nil
         dispatcher = PdDispatcher()
         PdBase.setDelegate(dispatcher)
+
+        // Put the bundled Pd resources on Pd's search path. The FABIAN HRTF set
+        // (fabian_dir256.txt, 38 MB) sits there next to the playback patches, so those
+        // find it by being in the same directory - a game's own Pd patcher, opened from
+        // the game folder, does not. With the resources on the search path,
+        // [rwa_binauralsimple~ 256 fabian_dir256.txt] resolves from any patch and the
+        // file no longer has to be shipped inside every game.
+        if let resourcePath = Bundle.main.resourcePath {
+            PdBase.add(toSearchPath: resourcePath)
+        }
         //rwa_binauralrir_tilde_setup();
         rwa_binauralsimple_tilde_setup();
-        //rwa_reverb_tilde_setup();
+        vas_reverb_tilde_setup();
         freeverb_tilde_setup();
         oggread_tilde_setup();
         
@@ -55,7 +79,7 @@ class RwaGameLoop:NSObject, PdListener
        
         stereoOut = PdBase.openFile("stereoout.pd", path: Bundle.main.resourcePath)
         if stereoOut == nil {
-            print("Failed to open patch!")
+            self.logger.error("Failed to open patch!")
         }
         
         for _ in 0 ..< RWA_MAXNUMBEROFPATCHERS
@@ -176,7 +200,7 @@ class RwaGameLoop:NSObject, PdListener
                        // if(patch.patcherTag != nil)
                         
                         dynamicPatchers.append(patch)
-                        print("Init Patcher: \(patch.myAsset.name) \(dynamicPatchers.count)")
+                        self.logger.info("Init Patcher: \(patch.myAsset.name) \(self.dynamicPatchers.count)")
                         let tag:Int32 = PdBase.dollarZero(forFile: patch.patcherTag)
                         let receivedFromPd:String = "\(tag)-playfinished"
                         dispatcher?.add(self, forSource: receivedFromPd)
@@ -197,7 +221,7 @@ class RwaGameLoop:NSObject, PdListener
             let tag:Int32 = PdBase.dollarZero(forFile: dynamicPatchers[i].patcherTag)
             let receivedFromPd:String = "\(tag)-playfinished"
             dispatcher?.remove(self, forSource: receivedFromPd)
-            print("freepatcher");
+            self.logger.info("freepatcher");
             PdBase.closeFile(dynamicPatchers[i].patcherTag)
         }
         dynamicPatchers.removeAll();
@@ -681,11 +705,7 @@ class RwaGameLoop:NSObject, PdListener
                let send2pd = "\(patcherTag)-end"
                PdBase.sendBang(toReceiver: send2pd)
                 
-                if #available(iOS 10.0, *) {
-                    os_log("%@", type: .debug, "Send End to Background Asset: \(entityAsset.value.asset.name) with patchertag: \(patcherTag)")
-                } else {
-                    print("Send End to Background Asset: \(entityAsset.value.asset.name) with patchertag: \(patcherTag)")
-                }
+                self.logger.info("Send End to Background Asset: \(entityAsset.value.asset.name) with patchertag: \(patcherTag)")
             }
         }
     }
@@ -700,11 +720,7 @@ class RwaGameLoop:NSObject, PdListener
                 let send2pd = "\(patcherTag)-end"
                 PdBase.sendBang(toReceiver: send2pd)
                 
-                if #available(iOS 10.0, *) {
-                    os_log("%@", type: .debug, "Send End to Active Asset: \(entityAsset.value.asset.name) with patchertag: \(patcherTag)")
-                } else {
-                    print("Send End to Active Asset: \(entityAsset.value.asset.name) with patchertag: \(patcherTag)")
-                }
+                self.logger.info("Send End to Active Asset: \(entityAsset.value.asset.name) with patchertag: \(patcherTag)")
             }
         }
         
@@ -720,6 +736,55 @@ class RwaGameLoop:NSObject, PdListener
         }
     }
     
+    /// Master output fade in stereoout.pd: "rwamasterfade" is a `<target> <ms>`
+    /// list into a [line~] factor that is independent of the user volume ("rwamainvolume").
+    /// Mirrors RwaSimulator::sendMasterFade in the Creator.
+    func sendMasterFade(_ target: Float, _ milliseconds: Int)
+    {
+        PdBase.sendList([target, Float(milliseconds)], toReceiver: "rwamasterfade")
+    }
+
+    /// Completes the release protocol for one patcher: cancel a possibly
+    /// pending fade, make the fade-out zero-length, and end playback.
+    /// Mirrors RwaRuntime::resetPatcher in the Creator.
+    func resetPatcher(_ patcherTag: Int32)
+    {
+        PdBase.sendBang(toReceiver: "\(patcherTag)-free")
+        PdBase.send(Float(0), toReceiver: "\(patcherTag)-fadeouttime")
+        PdBase.sendBang(toReceiver: "\(patcherTag)-end")
+    }
+
+    private func resetPool(_ pool: inout [pdPatcher])
+    {
+        for i in 0 ..< pool.count
+        {
+            resetPatcher(PdBase.dollarZero(forFile: pool[i].patcherTag))
+            pool[i].isBusy = false
+        }
+    }
+
+    /// Sweeps every pooled patcher with the release protocol at stop, so no
+    /// pending [delay] survives into the next run and switches a patch off
+    /// under a fresh asset.
+    /// Mirrors RwaRuntime::resetAllPatchers, with one deliberate divergence:
+    /// the Creator closes its dynamic patchers on every stop (which frees their
+    /// clocks), while the Player keeps them open across start/stop of a loaded
+    /// game, so they are swept with the same protocol here. 
+    func resetAllPatchers()
+    {
+        resetPool(&monoPatchers)
+        resetPool(&monoPatchersOgg)
+        resetPool(&stereoPatchers)
+        resetPool(&stereoPatchersOgg)
+        resetPool(&binauralMonoPatchers_fabian)
+        resetPool(&binauralMonoPatchersOgg_fabian)
+        resetPool(&binauralStereoPatchers_fabian)
+        resetPool(&binauralStereoPatchersOgg_fabian)
+        resetPool(&binaural5ChannelPatchers_fabian)
+        resetPool(&binaural7ChannelPatchers_fabian)
+        resetPool(&dynamicPatchers)
+    }
+
     func unblockAssets(state: RwaState)
     {
         for asset in state.assets {
@@ -754,7 +819,7 @@ class RwaGameLoop:NSObject, PdListener
         {
             distance = calculateDistance(hero.coordinates, p2: area.coordinates)
             radiusInKm = Double(area.radius/1000)
-            if(distance < radiusInKm + areaOffsetInKm)
+            if(distance <= radiusInKm + areaOffsetInKm)
             {
                 //print("Within Circle Area")
                 return true
@@ -794,23 +859,42 @@ class RwaGameLoop:NSObject, PdListener
     
     func setScene(scene: RwaScene)
     {
+        self.logger.info("Enter new scene: \(scene.name)")
+
+        // let bg assets of current scene fade out
         sendEnd2BackgroundAssets()
-        sendEnd2ActiveAssets()
-        
+
+        // release the old state's re-entry latch: the per-tick geographic unblock only
+        // scans the current scene, so it would stay latched forever after leaving here
+        if let currentState = hero.currentState {
+            currentState.blockUntilRadiusHasBeenLeft = false
+            self.logger.info("Unblocking state \(currentState.stateName)")
+        }
+
+        // switch to the new/first scene
         hero.currentScene = scene
-        currentScene = scene.name;
-        
-        if hero.currentState != nil {
-            hero.currentState?.blockUntilRadiusHasBeenLeft = false;}
-        if !hero.currentScene!.fallbackDisabled {
-            hero.currentState = hero.currentScene?.states[0] }
-        else {
+        hero.timeInCurrentScene = 0
+        currentScene = scene.name // global var, for display in view?
+
+        // activate fallback
+        // if fallback of new scene can be activated, notify active assets of previous state/scene to end
+        // (otherwise, active assets stay active until a new state is triggered)
+        if !scene.fallbackDisabled {
+            if scene.states.isEmpty {
+                logger.warning("Scene \(scene.name) has fallback enabled but no states; hero has no current state until a new state is triggered.")
+                hero.currentState = nil
+            } else {
+                let fallback = scene.states[0]
+                if !fallback.assets.isEmpty {
+                    sendEnd2ActiveAssets()
+                }
+                hero.currentState = fallback
+                hero.timeInCurrentState = 0
+            }
+        } else {
             hero.currentState = nil
         }
-        
-        hero.timeInCurrentState = 0
-        hero.timeInCurrentScene = 0
-        
+
         startBackgroundState()
         sceneChanged = true
         stateChanged = true
@@ -821,24 +905,24 @@ class RwaGameLoop:NSObject, PdListener
     
     func setEntityScene()
     {
+        // While the hero is still inside the current scene's area, stay. Without this,
+        // overlapping scene areas switch back and forth on every tick, each switch
+        // ending and restarting the background states.
+        // Mirror of RwaRuntime::setEntityScene in the Creator.
+        if let currentScene = hero.currentScene, entityIsWithinArea(currentScene, RWAAREAOFFSETTYPE_EXIT) {
+            return
+        }
+
         for scene in (scenes)
         {
             if(scene.level == hero.currentScene?.level)
             {
-                //print("Found equal level Scene: \(String(describing: scene.name))")
                 if(scene != hero.currentScene)
                 {
-                   // print("Found different equal level Scene: \(String(describing: scene.name))")
                     if(entityIsWithinArea(scene, RWAAREAOFFSETTYPE_ENTER))
                     {
                         setScene(scene: scene)
-                        
-                        if #available(iOS 10.0, *) {
-                            os_log("%@", type: .debug, "Enter Scene with new location: \(String(describing: scene.name))")
-                        } else {
-                            print("Enter Scene with new location: \(String(describing: scene.name))")
-                        }
-                    
+                        self.logger.info("Enter Scene with new location: \(String(describing: scene.name))")
                         return;
                     }
                 }
@@ -861,17 +945,14 @@ class RwaGameLoop:NSObject, PdListener
         hero.timeInCurrentState += schedulerRate/1000
         hero.timeInCurrentScene += schedulerRate/1000
         
+        // why is this necessary?
         if (fmod(hero.timeInCurrentState, 1) >= 0.01) {
             return;
         }
-            
-       /* else {
-            if #available(iOS 10.0, *) {
-                os_log("%@", type: .debug, "Time in current state: \(Int(hero.timeInCurrentState))")
-            } else {
-                print("Time in current state: \(Int(hero.timeInCurrentState))")
-            }
-        }*/
+        else {
+            logger.notice("Time in current state: \(Int(hero.timeInCurrentState))")
+        }
+        
         if(hero.currentState != nil)
         {
             if(hero.timeInCurrentState < (hero.currentState?.minStayTime)!) {
@@ -907,14 +988,19 @@ class RwaGameLoop:NSObject, PdListener
                             {
                                 enterConditionsFulfilled = false
                                 if(state.hintState != "") {
-                                    hint = (hero.currentScene?.getState(state.hintState))!
+                                    if let hintState = hero.currentScene?.getState(state.hintState) {
+                                        hint = hintState
+                                    }
+                                    else {
+                                        self.logger.warning("Hint state '\(state.hintState)' not found in current scene")
+                                    }
                                     state.blockUntilRadiusHasBeenLeft = true
                                 }
                                 
                                 break;
                             }
                             else {
-                                print("found required state")
+                                self.logger.info("found required state")
                             }
                         }
                     }
@@ -944,11 +1030,7 @@ class RwaGameLoop:NSObject, PdListener
                         unblockAssets(state: state)
                         hero.timeInCurrentState = 0
                         
-                        if #available(iOS 10.0, *) {
-                            os_log("%@", type: .debug, "Enter State: \(String(describing: hero.currentState?.stateName))")
-                        } else {
-                            print("Enter State: \(String(describing: hero.currentState?.stateName))")
-                        }
+                        self.logger.info("Enter State '\(hero.currentState!.stateName)'")
                         NotificationCenter.default.post(name: NSNotification.Name(rawValue: "Update State"), object: nil)
                         
                         break
@@ -995,11 +1077,7 @@ class RwaGameLoop:NSObject, PdListener
                 {
                     exitState = true
                     
-                    if #available(iOS 10.0, *) {
-                        os_log("%@", type: .debug, "Leave after Assets Finish")
-                    } else {
-                        print("Leave after Assets Finish")
-                    }
+                    self.logger.info("Leave after Assets Finish")
                 }
             }
             
@@ -1048,11 +1126,7 @@ class RwaGameLoop:NSObject, PdListener
                 let nextScene:RwaScene = hero.getScene(sceneName: newScene)
                 setScene(scene: nextScene)
                 
-                if #available(iOS 10.0, *) {
-                    os_log("%@", type: .debug, "Enter Scene after timeout")
-                } else {
-                    print("Enter Scene after timeout")
-                }
+                self.logger.info("Enter Scene after timeout")
             }
             
             else if(state.nextScene != "")
@@ -1060,19 +1134,19 @@ class RwaGameLoop:NSObject, PdListener
                 let nextScene:RwaScene = hero.getScene(sceneName: state.nextScene)
                 setScene(scene: nextScene)
                 
-                if #available(iOS 10.0, *) {
-                    os_log("%@", type: .debug, "Enter Scene")
-                } else {
-                    print("Enter Scene")
-                }
+                self.logger.info("Enter Scene '\(nextScene.name)'")
             }
               
             else if(state.nextState != "")
             {
-                let nextState:RwaState = (hero.currentScene?.getState(state.nextState))!
-                unblockAssets(state: nextState)
-                hero.currentState = nextState
-                hero.timeInCurrentState = 0
+                if let nextState = hero.currentScene?.getState(state.nextState) {
+                    unblockAssets(state: nextState)
+                    hero.currentState = nextState
+                    hero.timeInCurrentState = 0
+                }
+                else {
+                    self.logger.warning("Next state '\(state.nextState)' not found in current scene")
+                }
             }
             else
             {
@@ -1081,11 +1155,7 @@ class RwaGameLoop:NSObject, PdListener
                     hero.currentState = hero.currentScene?.states[0]
                     hero.timeInCurrentState = 0
                     
-                    if #available(iOS 10.0, *) {
-                        os_log("%@", type: .debug, "Enter Fallbackstate")
-                    } else {
-                        print("Enter Fallbackstate")
-                    }
+                    self.logger.info("Enter Fallbackstate")
                 }
             }
         }
@@ -1109,6 +1179,7 @@ class RwaGameLoop:NSObject, PdListener
     
     func sendDistance(_ channel:Int,_ patcherTag:Int, _ distance: Float)
     {
+        guard distance.isFinite else { return }   // the binaural external casts to int: NaN is undefined behaviour
         let pdChannel:Int = channel+1
         let distance2Pd:String = "\(patcherTag)-distance\(pdChannel)"
         PdBase.send(distance, toReceiver: distance2Pd)
@@ -1116,6 +1187,7 @@ class RwaGameLoop:NSObject, PdListener
     
     func sendBearing(_ channel:Int,_ patcherTag:Int, _ bearing: Float)
     {
+        guard bearing.isFinite else { return }
         let pdChannel:Int = channel+1
         let bearing2Pd:String = "\(patcherTag)-azimuth\(pdChannel)"
         PdBase.send(bearing, toReceiver: bearing2Pd)
@@ -1123,66 +1195,15 @@ class RwaGameLoop:NSObject, PdListener
     
     func sendElevation(_ channel:Int,_ patcherTag:Int, _ elevation: Float)
     {
+        guard elevation.isFinite else { return }
         let pdChannel:Int = channel+1
         let elevation2Pd:String = "\(patcherTag)-elevation\(pdChannel)"
         PdBase.send(elevation, toReceiver: elevation2Pd)
     }
     
-    func getOffsetForChannel(_ channel:Int, playbackType:Int) -> Int
-    {
-        switch(playbackType)
-        {
-            case RWAPLAYBACKTYPE_BINAURALMONO:
-                return 0;
-            
-            case RWAPLAYBACKTYPE_BINAURALMONO_FABIAN:
-                return 0;
-            
-            case RWAPLAYBACKTYPE_BINAURALSTEREO:
-            if(channel == 0)
-                {return -60}
-            if(channel == 1)
-                {return 60}
-            
-            case RWAPLAYBACKTYPE_BINAURALSTEREO_FABIAN:
-                if(channel == 0)
-                    {return -60}
-                if(channel == 1)
-                    {return 60}
-            
-            case RWAPLAYBACKTYPE_BINAURAL5CHANNEL:
-                if(channel == 0)
-                    {return -60}
-                if(channel == 1)
-                    {return 0}
-                if(channel == 2)
-                    {return 60}
-                if(channel == 3)
-                    {return -120}
-                if(channel == 4)
-                    {return 120}
-            
-            case RWAPLAYBACKTYPE_BINAURAL5CHANNEL_FABIAN:
-                if(channel == 0)
-                    {return -60}
-                if(channel == 1)
-                    {return 0}
-                if(channel == 2)
-                    {return 60}
-                if(channel == 3)
-                    {return -120}
-                if(channel == 4)
-                    {return 120}
-            
-            default:
-                return 0
-        }
-        return 0
-    }
-    
     func calculateChannelBearingAndDistance(_ channel:Int, _ asset:RwaAsset)
     {
-        var offset = getOffsetForChannel(channel, playbackType: Int(asset.playbackType))
+        var offset = RwaAsset.channelOffsetForPlaybackType(Int(asset.playbackType), channel)
         offset += (360 - asset.rotateOffset) % 360;
         
         if(asset.individuellChannelPosition[channel] == false) {
@@ -1190,29 +1211,29 @@ class RwaGameLoop:NSObject, PdListener
             if asset.playbackType == RWAPLAYBACKTYPE_MONO || asset.playbackType == RWAPLAYBACKTYPE_STEREO {
                 channelRadius = 0
             }
-            asset.channelCoordinates[channel] = calculateDestination(asset.currentPosition, channelRadius, Double(Int(Float(offset)+asset.currentRotateAngleOffset)%360)) }
+            asset.channelCoordinates[channel] = calculateDestination(asset.currentPosition, channelRadius, wrap360(Double(offset) + Double(asset.currentRotateAngleOffset))) }
 
-        if(asset.fixedAzimuth < 0) {
-            asset.channelBearing[channel] = Float(calculateBearing(hero.coordinates, p2: asset.channelCoordinates[channel], headDirection: Double(hero.azimuth)))
-        }
-        else {
-            asset.channelBearing[channel] = Float(asset.fixedAzimuth + Double(offset))
-        }
-        
         if(asset.fixedDistance < 0)
         {
-            if(asset.minDistance == -1) {
-                asset.channelDistance[channel] = Float(calculateDistance(hero.coordinates, p2: asset.channelCoordinates[channel])) * 1000}
-            else
-            {
-                asset.channelDistance[channel] = Float(calculateDistance(hero.coordinates, p2: asset.channelCoordinates[channel])) * 1000
-                if(asset.channelDistance[channel] < Float(asset.minDistance)) {
-                    asset.channelDistance[channel] = Float(asset.minDistance)
-                 }
+            var distance = calculateDistanceInMeters(hero.coordinates, p2: asset.channelCoordinates[channel])
+            if(asset.minDistance >= 0 && distance < asset.minDistance) {
+                distance = asset.minDistance   // keeps the listener from walking "through" the source
             }
+            asset.channelDistance[channel] = Float(distance)
         }
         else {
             asset.channelDistance[channel] = Float(asset.fixedDistance)
+        }
+
+        // channelBearing holds the world bearing of the channel as seen from the listener; the
+        // head rotation is applied in sendData2Asset. A fixed azimuth is already listener-relative
+        // and is stored as the final value (no head rotation is applied to it, see sendData2Asset).
+        // mirrors RwaRuntime::calculateChannelBearingAndDistance.
+        if(asset.fixedAzimuth < 0) {
+            asset.channelBearing[channel] = Float(calculateWorldBearing(hero.coordinates, p2: asset.channelCoordinates[channel]))
+        }
+        else {
+            asset.channelBearing[channel] = Float(wrap360(asset.fixedAzimuth + Double(offset)))
         }
     }
     
@@ -1235,83 +1256,59 @@ class RwaGameLoop:NSObject, PdListener
         {
             PdBase.send(hero.coordinates.longitude, toReceiver: lon2Pd)
             PdBase.send(hero.coordinates.latitude, toReceiver: lat2Pd)
-            
+        }
+
+        if(Int(asset.type) == RWAASSETTYPE_PD && !asset.headtrackerRelative2Source)
+        {
+            // The patch spatialises on its own from the raw head orientation:
+            // one set of data, azimuth/elevation are the head values, not source-relative.
             calculateChannelBearingAndDistance(0, asset)
-            sendDistance(0, intPatcherTag , asset.channelDistance[0])
-            
-            if(asset.headtrackerRelative2Source)
+            let totalDistance = calculateDistanceWithAltitude(Double(asset.channelDistance[0]), p2: Double(asset.elevation))
+            sendDistance(0, intPatcherTag , Float(totalDistance))
+            sendBearing(0, intPatcherTag , Float(azimuth))
+            sendElevation(0, intPatcherTag , Float(elevation))
+        }
+        else
+        {
+            let numChannels = asset.playbackChannelCount()
+
+            for i in 0 ..< numChannels
             {
-                sendBearing(0, intPatcherTag , asset.channelBearing[0])
-                sendElevation(0, intPatcherTag , asset.elevation)
+                calculateChannelBearingAndDistance(i, asset)
+                let horizontalDistance = max(Double(asset.channelDistance[i]), 0.0)
+                let altitude = Double(asset.elevation)
+                // atan2 is finite at horizontalDistance == 0 (0 or +-90), unlike atan(altitude / d).
+                let worldElevation = radians2degrees(atan2(altitude, horizontalDistance))
+                let totalDistance = calculateDistanceWithAltitude(horizontalDistance, p2: altitude)
+
+                let relAzimuth: Double
+                let channelElevation: Double
+                if(asset.fixedAzimuth < 0) {
+                    let rel = calculateRelativeDirection(bearing: Double(asset.channelBearing[i]), elevation: worldElevation,
+                                                         headYaw: hero.azimuth, headPitch: hero.elevation)
+                    relAzimuth = rel.azimuth
+                    channelElevation = rel.elevation
+                }
+                else {
+                    // Fixed orientation: the source keeps its place relative to the head, so
+                    // neither yaw nor pitch is applied.
+                    relAzimuth = Double(asset.channelBearing[i])
+                    channelElevation = worldElevation
+                }
+
+                sendDistance(i, intPatcherTag , Float(totalDistance))
+                sendBearing(i, intPatcherTag , Float(relAzimuth))
+                sendElevation(i, intPatcherTag , Float(channelElevation))
             }
-            else
-            {
-                sendBearing(0, intPatcherTag , Float(azimuth))
-                sendElevation(0, intPatcherTag , Float(elevation))
-            }
-            
+        }
+
+        if(Int(asset.type) == RWAASSETTYPE_PD)
+        {
             if(stepCount != lastStep)
             {
                 lastStep = stepCount
                 PdBase.sendBang(toReceiver: step2Pd)
-                print("STEP to Pd")
-            }
-        }
-        else
-        {
-            if( (asset.playbackType == Int32(RWAPLAYBACKTYPE_BINAURALMONO)) ||
-                (asset.playbackType == Int32(RWAPLAYBACKTYPE_BINAURALMONO_FABIAN)) ||
-                (asset.playbackType == Int32(RWAPLAYBACKTYPE_MONO) ) ||
-                (asset.playbackType == Int32(RWAPLAYBACKTYPE_STEREO)) )
-            {
-                calculateChannelBearingAndDistance(0, asset)
-                let elevation = calculateElevationEasy(hero.coordinates, p2: asset.channelCoordinates[0], elevation: Double(asset.elevation), headDirection: Double(hero.elevation))
-                let totalDistance = calculateDistanceWithAltitude(Double(asset.channelDistance[0]), p2: Double(asset.elevation))
-                
-                sendDistance(0, intPatcherTag , Float(totalDistance))
-                sendBearing(0, intPatcherTag , asset.channelBearing[0])
-                sendElevation(0, intPatcherTag , Float(elevation))
-            }
-            
-            if(asset.playbackType == Int32(RWAPLAYBACKTYPE_BINAURALSTEREO) ||
-               asset.playbackType == Int32(RWAPLAYBACKTYPE_BINAURALSTEREO_FABIAN) )
-            {
-                for i in 0 ..< 2
-                {
-                    calculateChannelBearingAndDistance(i, asset)
-                    let elevation = calculateElevationEasy(hero.coordinates, p2: asset.channelCoordinates[i], elevation: Double(asset.elevation), headDirection: Double(hero.elevation))
-                    let totalDistance = calculateDistanceWithAltitude(Double(asset.channelDistance[i]), p2: Double(asset.elevation))
-                    sendDistance(i, intPatcherTag , Float(totalDistance))
-                    sendBearing(i, intPatcherTag , asset.channelBearing[i])
-                    sendElevation(i, intPatcherTag , Float(elevation))
-                }
-            }
-            
-            if(asset.playbackType == Int32(RWAPLAYBACKTYPE_BINAURAL5CHANNEL) ||
-               asset.playbackType == Int32(RWAPLAYBACKTYPE_BINAURAL5CHANNEL_FABIAN))
-            {
-                for i in 0 ..< 5
-                {
-                    calculateChannelBearingAndDistance(i, asset)
-                    let elevation = calculateElevationEasy(hero.coordinates, p2: asset.channelCoordinates[i], elevation: Double(asset.elevation), headDirection: Double(hero.elevation))
-                    let totalDistance = calculateDistanceWithAltitude(Double(asset.channelDistance[i]), p2: Double(asset.elevation))
-                    sendDistance(i, intPatcherTag , Float(totalDistance))
-                    sendBearing(i, intPatcherTag , asset.channelBearing[i])
-                    sendElevation(i, intPatcherTag , Float(elevation))
-                }
-            }
-            
-            if(asset.playbackType == Int32(RWAPLAYBACKTYPE_BINAURAL7CHANNEL_FABIAN))
-            {
-                for i in 0 ..< 7
-                {
-                    calculateChannelBearingAndDistance(i, asset)
-                    let elevation = calculateElevationEasy(hero.coordinates, p2: asset.channelCoordinates[i], elevation: Double(asset.elevation), headDirection: Double(hero.elevation))
-                    let totalDistance = calculateDistanceWithAltitude(Double(asset.channelDistance[i]), p2: Double(asset.elevation))
-                    sendDistance(i, intPatcherTag , Float(totalDistance))
-                    sendBearing(i, intPatcherTag , asset.channelBearing[i])
-                    sendElevation(i, intPatcherTag , Float(elevation))
-                }
+                self.logger.info("STEP to Pd")
             }
         }
         
@@ -1347,13 +1344,19 @@ class RwaGameLoop:NSObject, PdListener
             asset.currentRotateAngleOffset += asset.rotateOffsetPerTick
         }
         
+        // playhead tracking
         if(asset.updatePlayheadPosition)
         {
-            asset.playheadPositionWithoutOffset += Double(schedulerRate)
+            // playheadPositionWithoutOffset is tracked in ms
+            asset.playheadPositionWithoutOffset += Double(schedulerRate) // 10 ms
             if(asset.playheadPositionWithoutOffset >= Double(asset.offset)) {
-                asset.playheadPosition += Double(schedulerRate)  * sampleRate
+                asset.playheadPosition += Double(schedulerRate)  * sampleRate // 10 * 48 = 480 samples per scheduler tick
             }
             
+            // if asset reached fadeOutAfter:
+            // - loop: reset playheadPosition
+            // - oneshot: stop tracking playheadPosition
+            // (playheadPosition is tracked in samples)
             if(asset.playheadPosition >= asset.fadeOutAfter * sampleRate)
             {
                 asset.playheadPosition = 0;
@@ -1366,34 +1369,57 @@ class RwaGameLoop:NSObject, PdListener
     
     func sendData2ActiveAssets()
     {
+        // at the beginning of a game, this evaluates to FALLBACK state
         if(hero.currentState == nil) {
             return
         }
-        
-        if(hero.activeAssets.isEmpty) {
-            return
+
+        // Instruments interval per game-tick Pd flush: every PdBase.send in
+        // here takes libpd's sys_lock, which the render callback holds for a
+        // whole audio buffer. Contention shows up as long intervals here.
+        let spid = OSSignpostID(log: headtrackingSignpostLog)
+        os_signpost(.begin, log: headtrackingSignpostLog, name: "pd_flush", signpostID: spid)
+        defer { os_signpost(.end, log: headtrackingSignpostLog, name: "pd_flush", signpostID: spid) }
+
+        if(!hero.activeAssets.isEmpty) {
+            for mapItem in hero.activeAssets
+            {
+                sendData2Asset(mapItem: mapItem.value);
+            }
+            step = 0;
         }
-        
-        for mapItem in hero.backgroundAssets
-        {
-            sendData2Asset(mapItem: mapItem.value);
+
+        if(!hero.backgroundAssets.isEmpty) {
+            for mapItem in hero.backgroundAssets
+            {
+                sendData2Asset(mapItem: mapItem.value);
+            }
+            step = 0;
         }
-        
-        for mapItem in hero.activeAssets
-        {
-            sendData2Asset(mapItem: mapItem.value);
-        }
-        step = 0;
     }
     
-    func sendInitValues2Pd(_ asset:RwaAsset, _ patcherTag: Int)
+    // The gain that actually reaches Pd: asset gain * state gain * scene gain.
+    // Creator sends this every tick, we only need it at activation since
+    // nothing edits gain while a game runs.
+    func effectiveGain(_ asset: RwaAsset, _ state: RwaState?, _ scene: RwaScene?) -> Double
+    {
+        var gain = asset.gain
+        if let state = state {
+            gain *= state.gain
+        }
+        if let scene = scene {
+            gain *= scene.gain
+        }
+        return gain
+    }
+
+    func sendInitValues2Pd(_ asset:RwaAsset, _ patcherTag: Int, gain: Double)
     {
         var pdReceiver: String
         
         if(asset.moveFromStartPosition)
         {
-            asset.currentPosition.latitude = asset.startPosition.latitude
-            asset.currentPosition.longitude = asset.startPosition.longitude
+            asset.currentPosition = asset.startPosition
             asset.reachedEndPosition = false
         }
         else
@@ -1423,9 +1449,23 @@ class RwaGameLoop:NSObject, PdListener
         asset.movingDistancePerTick = Double(asset.movementSpeed) * Double(schedulerRate)/1000.0
         asset.rotateOffsetPerTick = Float(Double(asset.rotateFrequency) * 360.0 * Double(schedulerRate)/1000.0)
         asset.currentRotateAngleOffset = 0
-        
-        pdReceiver = "\(patcherTag)-playheadposition"
-        PdBase.send((Double(asset.playheadPosition)), toReceiver: pdReceiver)
+
+        // shouldn't this be asset.currentPosition? so that moving assets start  in the right place? (see RWA Creator comments)
+        pdReceiver = "\(patcherTag)-assetlon"
+        PdBase.send(Double(asset.coordinates.longitude), toReceiver: pdReceiver)
+
+        pdReceiver = "\(patcherTag)-assetlat"
+        PdBase.send(Double(asset.coordinates.latitude), toReceiver: pdReceiver)
+
+        // .ogg player needs samplerate
+        pdReceiver = "\(patcherTag)-samplerate"
+        PdBase.send((Double(sampleRate * 1000)), toReceiver: pdReceiver)
+
+        // how many azimuthN/distanceN/elevationN channels this asset will be
+        // streamed, so patches can adapt (derived from the playback mode; the
+        // channelcount XML attribute is unreliable and not used)
+        pdReceiver = "\(patcherTag)-numchannels"
+        PdBase.send(Double(asset.playbackChannelCount()), toReceiver: pdReceiver)
         
         pdReceiver = "\(patcherTag)-dampingfunction"
         PdBase.send((Double(asset.dampingFunction)), toReceiver: pdReceiver)
@@ -1451,8 +1491,9 @@ class RwaGameLoop:NSObject, PdListener
         pdReceiver = "\(patcherTag)-loop"
         PdBase.send(boolean2Double(asset.loop), toReceiver: pdReceiver)
         
+        // effective gain (scene x state x asset), see effectiveGain(); also in RWA Creator
         pdReceiver = "\(patcherTag)-gain"
-        PdBase.send(Double(asset.gain), toReceiver: pdReceiver)
+        PdBase.send(gain, toReceiver: pdReceiver)
         
         pdReceiver = "\(patcherTag)-fadeintime"
         PdBase.send(Double(asset.fadeInTime), toReceiver: pdReceiver)
@@ -1463,30 +1504,34 @@ class RwaGameLoop:NSObject, PdListener
         pdReceiver = "\(patcherTag)-crossfadetime"
         PdBase.send(Double(asset.crossfadeTime), toReceiver: pdReceiver)
         
-        pdReceiver = "\(patcherTag)-firstcrossfade"
-        PdBase.send(Double(firstCrossfadeAfter), toReceiver: pdReceiver)
-        
         pdReceiver = "\(patcherTag)-crossfadeafter"
         PdBase.send(Double(asset.fadeOutAfter), toReceiver: pdReceiver)
         
+        pdReceiver = "\(patcherTag)-firstcrossfade"
+        PdBase.send(Double(firstCrossfadeAfter), toReceiver: pdReceiver)
+
+        pdReceiver = "\(patcherTag)-playheadposition"
+        PdBase.send((Double(asset.playheadPosition)), toReceiver: pdReceiver)
+
+        // fresh seed per activation for [random] etc. in Pd asset patches
+        pdReceiver = "\(patcherTag)-seed"
+        PdBase.send(Double(1 + (seedSource() & 0xFFFFFE)), toReceiver: pdReceiver)
+
         pdReceiver = "\(patcherTag)-play"
         let path = fullAssetPath + "/" + asset.name
         PdBase.sendSymbol(path , toReceiver: pdReceiver)
         
-        if #available(iOS 10.0, *) {
-            os_log("%@", type: .debug, "NEW ACTIVE ASSET: \(asset.name) send to receiver \(pdReceiver) crossfadeafter: \(asset.fadeOutAfter)")
-        } else {
-            print("NEW ACTIVE ASSET: \(asset.name) send to receiver \(pdReceiver) crossfadeafter: \(asset.fadeOutAfter)")
-        }
+        self.logger.debug("Initialised asset: \(asset.name) sent to patcher id \(patcherTag), gain: \(asset.gain)")
     }
     
     func startBackgroundState()
     {
         var state: RwaState
-        var gain2Pd: String
         var patcherTag: Int32
         
-        state = (hero.currentScene?.backgroundState)!
+        state = hero.currentScene!.backgroundState
+        
+        self.logger.info("Starting Background State of \(hero.currentScene!.name)");
         
         if(state.stateName == "") {
             return }
@@ -1495,13 +1540,19 @@ class RwaGameLoop:NSObject, PdListener
         
         for asset in state.assets
         {
+            // An instance from an earlier visit may still be fading out (scene re-entered
+            // within the fade-out window). Park its patcher for release on its
+            // "-playfinished" before the new instance takes over the map slot.
+            // Mirror of RwaRuntime::startBackgroundState in the Creator.
+            if let fading = hero.backgroundAssets.removeValue(forKey: asset.uniqueId) {
+                assetsPendingRelease.append(fading)
+            }
+
             patcherTag = findFreePatcher(asset: asset)
-            gain2Pd = "\(patcherTag)-gain"
-            PdBase.send(asset.gain, toReceiver: gain2Pd)
-            
-            sendInitValues2Pd(asset, Int(patcherTag))
+            sendInitValues2Pd(asset, Int(patcherTag), gain: effectiveGain(asset, state, hero.currentScene)) // sends "-gain" itself
             let mapItem: RwaEntity.AssetMapItem = RwaEntity.AssetMapItem(asset, patcherTag)
             hero.backgroundAssets[asset.uniqueId] = mapItem
+            self.logger.info("Add Background Asset '\(asset.name)'")
         }
     }
     
@@ -1509,7 +1560,12 @@ class RwaGameLoop:NSObject, PdListener
     {
         hero.timeInCurrentScene = 0;
         hero.timeInCurrentState = 0;
-        
+
+        for item in assetsPendingRelease {
+            releasePatcherFromItem(item)
+        }
+        assetsPendingRelease.removeAll()
+
         if(!scenes.isEmpty)
         {
             for scene in scenes
@@ -1535,11 +1591,7 @@ class RwaGameLoop:NSObject, PdListener
         
         if(!scenes.isEmpty)
         {
-            hero.currentScene? = scenes[0]
-            hero.currentState = hero.currentScene?.states[0]
-            sceneChanged = true
-            stateChanged = true
-            startBackgroundState()
+            setScene(scene: scenes[0])
         }
     }
     
@@ -1549,28 +1601,28 @@ class RwaGameLoop:NSObject, PdListener
             return }
         if(hero.currentState?.assets.isEmpty)! {
             return }
-        
+
         for asset in (hero.currentState?.assets)!
         {
             if(!hero.isActiveAsset(asset.uniqueId) && !asset.blocked && !asset.mute && !asset.blockedForever)
             {
-                if #available(iOS 10.0, *) {
-                    os_log("%@", type: .debug, "Start asset for state: \(String(describing: hero.currentState))")
-                } else {
-                    print("Start asset for state: \(String(describing: hero.currentState))")
-                }
+                let patcherTag = findFreePatcher(asset: asset)
+                sendInitValues2Pd(asset, Int(patcherTag), gain: effectiveGain(asset, hero.currentState, hero.currentScene))
+
                 if(asset.playOnce) {
                     asset.blockedForever = true;
                 }
-                      
-                let patcherTag = findFreePatcher(asset: asset)
-                sendInitValues2Pd(asset, Int(patcherTag))
+
                 hero.activeAssets[asset.uniqueId] = RwaEntity.AssetMapItem(asset, patcherTag)
+
+                self.logger.info("Add active asset for state '\(hero.currentState!.stateName)': \(asset.name)")
+
                 break
             }
         }
     }
     
+    // SecondViewController.timer (10ms) -> SecondViewController.countUp() RwaGameLoop.updateGameState() -> RwaGameLoop.processAssets()
     func updateGameState()
     {
         sendData2ActiveAssets()
@@ -1608,11 +1660,7 @@ class RwaGameLoop:NSObject, PdListener
                     PdBase.send(Double(0.0), toReceiver: gain2Pd)
                     hero.removeActiveAsset(Int32(patcherTag))
                     
-                    if #available(iOS 10.0, *) {
-                        os_log("%@", type: .debug, "Release patcher from asset \(mapItem.value.asset.name)")
-                    } else {
-                        print("Release patcher from asset \(patcherTag) \(mapItem.value.asset.name) ")
-                    }
+                    self.logger.info("Release patcher \(patcherTag) of asset \(mapItem.value.asset.name)")
                     
                     releasePatcherFromItem(mapItem.value)
                 }
@@ -1626,47 +1674,53 @@ class RwaGameLoop:NSObject, PdListener
                     PdBase.send(Double(0.0), toReceiver: gain2Pd)
                     hero.removeBackgroundAsset(Int32(patcherTag))
                     
-                    if #available(iOS 10.0, *) {
-                        os_log("%@", type: .debug, "Release patcher from asset \(mapItem.value.asset.name)")
-                    } else {
-                        print("Release patcher from asset \(patcherTag) \(mapItem.value.asset.name) ")
-                    }
+                    self.logger.info("Release patcher \(patcherTag) of background-asset \(mapItem.value.asset.name)")
                     
                     releasePatcherFromItem(mapItem.value)
                     
                 }
             }
+
+            // superseded background instance finished its fade-out
+            assetsPendingRelease.removeAll { item in
+                if item.patcherTag == Int32(patcherTag) {
+                    releasePatcherFromItem(item)
+                    self.logger.info("Released superseded background patcher \(patcherTag)")
+                    return true
+                }
+                return false
+            }
         }
         
         if(parts.last == "back2ios") {
-            print("bang")
+            self.logger.debug("PD, bang")
         }
     }
     
     func receive(_ received: Float, fromSource source: String!) {
         
         if(source == "back2ios") {
-            print("back2ios: \(received)")
+            self.logger.debug("PD, from back2ios: \(received)")
         }
         
         if(source == "back2ios1") {
-            print("back2ios1: \(received)")
+            self.logger.debug("PD, from back2ios1: \(received)")
         }
         
         if(source == "back2ios2") {
-            print("back2ios2: \(received)")
+            self.logger.debug("PD, from back2ios2: \(received)")
         }
     }
     
     func receiveMessage(_ message: String!, withArguments arguments: [AnyObject]!, fromSource source: String!) {
         
         for i in 0 ..< arguments.count {
-            print("message: \(arguments[i])")
+            self.logger.debug("PD, message: \(String(describing: arguments[i]))")
         }
     }
     
     func receiveSymbol(_ symbol: String!, fromSource source: String!)
     {
-        print("symbol: \(symbol))")
+        self.logger.debug("PD, symbol: \(symbol ?? "<empty>"))")
     }
 }

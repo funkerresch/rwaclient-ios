@@ -93,44 +93,94 @@ func calculateDistanceWithAltitude(_ p1:Double, p2:Double) -> Double
     return d;
 }
 
-func calculateElevationEasy(_ p1:CLLocationCoordinate2D, p2:CLLocationCoordinate2D, elevation:Double, headDirection:Double) -> Double
+// Angle normalisation, mirrors RwaUtilities::wrap360 / wrap180 in RWA Creator.
+
+func wrap360(_ degrees: Double) -> Double   // -> [0, 360)
 {
-    let d = calculateDistanceInMeters(p1, p2: p2)
-    let vd = elevation
-    var relativeElevation = atan(vd/d)
-    relativeElevation = radians2degrees(relativeElevation)
-    relativeElevation -= headDirection;
-    return relativeElevation
+    var wrapped = fmod(degrees, 360.0)
+    if wrapped < 0 {
+        wrapped += 360.0
+    }
+    if wrapped >= 360.0 {   // fmod rounding (e.g. -1e-17 + 360)
+        wrapped = 0.0
+    }
+    return wrapped + 0.0    // normalise -0.0
 }
 
-// calculates bearing between p1 and p2
+func wrap180(_ degrees: Double) -> Double   // -> (-180, 180]
+{
+    var wrapped = fmod(degrees, 360.0)
+    if wrapped > 180.0 {
+        wrapped -= 360.0
+    }
+    else if wrapped <= -180.0 {
+        wrapped += 360.0
+    }
+    return wrapped + 0.0
+}
+
+// world bearing from p1 to p2, clockwise from north, [0, 360)
+// (RwaUtilities::calculateWorldBearing).
+
+func calculateWorldBearing(_ p1:CLLocationCoordinate2D, p2:CLLocationCoordinate2D) -> Double
+{
+    let phi1 = degrees2radians(p1.latitude);
+    let phi2 = degrees2radians(p2.latitude);
+    let lam1 = degrees2radians(p1.longitude);
+    let lam2 = degrees2radians(p2.longitude);
+    
+    let radians = atan2(sin(lam2-lam1)*cos(phi2),cos(phi1)*sin(phi2) - sin(phi1)*cos(phi2)*cos(lam2-lam1));
+    return wrap360(radians2degrees(radians))
+}
+
+// bearing with the engine +180 convention (180 = "ahead"),
+// kept for the moving-asset direction (RwaUtilities::calculateBearing1).
 
 func calculateBearing(_ p1:CLLocationCoordinate2D, p2:CLLocationCoordinate2D) -> Double
 {
-    let phi1 = degrees2radians(p1.latitude);
-    let phi2 = degrees2radians(p2.latitude);
-    let lam1 = degrees2radians(p1.longitude);
-    let lam2 = degrees2radians(p2.longitude);
-    
-    let radians = atan2(sin(lam2-lam1)*cos(phi2),cos(phi1)*sin(phi2) - sin(phi1)*cos(phi2)*cos(lam2-lam1));
-    let degrees = radians2degrees(radians);
-    return (degrees+180).truncatingRemainder(dividingBy: 360);
+    return wrap360(calculateWorldBearing(p1, p2: p2) + 180.0)
 }
 
-// calculates bearing between p1 and p2 with head orientation
+// Source direction relative to the head, from one rotation (yaw + pitch, roll
+// ignored). All angles in degrees.
+// 
+// bearing: world bearing of the source, clockwise from north
+// elevation: world elevation of the source (atan2(altitude, horizontal distance))
+// headYaw: clockwise from north
+// headPitch: positive up
+//
+// mirrors RwaUtilities::calculateRelativeDirection in RWA Creator.
+// keep the operation order identical so both engines produce the same numbers.
 
-func calculateBearing(_ p1:CLLocationCoordinate2D, p2:CLLocationCoordinate2D, headDirection: Double) -> Double
+func calculateRelativeDirection(bearing: Double, elevation: Double, headYaw: Double, headPitch: Double) -> (azimuth: Double, elevation: Double)
 {
-    let phi1 = degrees2radians(p1.latitude);
-    let phi2 = degrees2radians(p2.latitude);
-    let lam1 = degrees2radians(p1.longitude);
-    let lam2 = degrees2radians(p2.longitude);
-    
-    let radians = atan2(sin(lam2-lam1)*cos(phi2),cos(phi1)*sin(phi2) - sin(phi1)*cos(phi2)*cos(lam2-lam1));
-    var degrees = radians2degrees(radians);
-    degrees -= headDirection
-    degrees += 360
-    return (degrees+180).truncatingRemainder(dividingBy: 360);
+    let b = degrees2radians(bearing)
+    let e = degrees2radians(elevation)
+    let psi = degrees2radians(headYaw)
+    let theta = degrees2radians(headPitch)
+
+    // source unit vector (east, north, up)
+    let vx = cos(e) * sin(b)
+    let vy = cos(e) * cos(b)
+    let vz = sin(e)
+
+    // head axes: forward, up, right
+    let fx = cos(theta) * sin(psi)
+    let fy = cos(theta) * cos(psi)
+    let fz = sin(theta)
+    let ux = -sin(theta) * sin(psi)
+    let uy = -sin(theta) * cos(psi)
+    let uz = cos(theta)
+    let rx = cos(psi)
+    let ry = -sin(psi)
+
+    let xf = vx * fx + vy * fy + vz * fz
+    let xr = vx * rx + vy * ry
+    let xu = vx * ux + vy * uy + vz * uz
+
+    let azimuth = wrap360(radians2degrees(atan2(xr, xf)) + 180.0)
+    let relativeElevation = radians2degrees(atan2(xu, hypot(xf, xr)))
+    return (azimuth, relativeElevation)
 }
 
 // checks whether coordinate p is within polygon consisting of corners
@@ -211,14 +261,14 @@ extension FileManager {
         // let aWeekAgo = calendar.date(byAdding: .day, value: -7, to: Date())!
         do {
             let resources = try fileUrl.resourceValues(forKeys: [.contentModificationDateKey])
-            let modificationDate = resources.contentModificationDate!
-            return modificationDate
+            if let modificationDate = resources.contentModificationDate {
+                return modificationDate
+            }
+        } catch {
+            logger.error("Failed to fetch modification date for \(fileUrl.path): \(error)")
         }
-        
-        catch {
-            print(error)
-        }
-        return Date(timeIntervalSince1970: Foundation.TimeInterval(0))
+        // fallback: return Jan 1, 1970 if file doesn't exist or date couldn't be read
+        return Date(timeIntervalSince1970: 0)
     }
     
     static public func createDirectory(myDir: URL)
@@ -230,30 +280,30 @@ extension FileManager {
             }
         }
         catch {
-            print("Cannot create Folder item at \(myDir.relativePath): \(error)")
+            logger.error("Cannot create Folder item at \(myDir.relativePath): \(error)")
         }
     }
     
-    open func removeIfExists(srcURL: URL)
+    public func removeIfExists(srcURL: URL)
     {
         do {
             if FileManager.default.fileExists(atPath: srcURL.path) {
 
 
                     try FileManager.default.removeItem(at: srcURL)
-                    print("File exists, removing it!")
+                logger.debug("File exists, removing it!")
          
             }
             
     
         } catch (let error) {
-            print("Cannot move item to \(srcURL)  \(error)")
+            logger.error("Cannot remove item \(srcURL): \(error)")
 
         }
         
     }
 
-    open func secureCopyItem(at srcURL: URL, to dstURL: URL) -> Bool
+    public func secureCopyItem(at srcURL: URL, to dstURL: URL) -> Bool
     {
         do {
             if FileManager.default.fileExists(atPath: dstURL.path) {
@@ -262,17 +312,17 @@ extension FileManager {
                 
                 if(srcModDate > dstModDate) {
                     try FileManager.default.removeItem(at: dstURL)
-                    print("Found newer version, removed old")
+                    logger.info("Found newer version, removed old")
                 }
                 else {
-                    print("File exists, no update necessary")
+                    logger.info("File exists, no update necessary (\(dstURL))")
                     return false
                 }
             }
             
             try FileManager.default.copyItem(at: srcURL, to: dstURL)
         } catch (let error) {
-            print("Cannot copy item at \(srcURL) to \(dstURL): \(error)")
+            logger.error("Cannot copy item at \(srcURL) to \(dstURL): \(error)")
             return false
         }
         return true
@@ -334,10 +384,138 @@ extension String  {
 }
 
 extension UIViewController {
-     func sendDummyOscMessage() {
-        let message = F53OSCMessage(addressPattern: "/dummy", arguments: ["Gandalf", "dummy"])
-        oscClient.send(message)
-        coreLocationController?.locationManager.stopUpdatingLocation()
+    /// Points the OSC client/server at the configured rwaCreator and starts
+    /// listening. The receiver (F53OSCPacketDestination) is set separately by
+    /// whichever controller owns message handling — currently the Control tab.
+    func startOscListening() {
+        oscClient.host = rwaCreatorIP
+        oscClient.port = 8000
+        oscServer.startListening()
+    }
+
+    /// Registers or unregisters with rwaCreator, mirroring the old Control
+    /// Data tab's Register button. Flips the `registered` global; callers
+    /// refresh their own UI from it afterwards. Shared here so both the
+    /// Settings tab (the button's new home) and the Control tab's resume
+    /// logic go through one path.
+    func toggleCreatorRegistration() {
+        // Point the OSC client at the Creator BEFORE anything is sent:
+        // F53OSCClient defaults to "localhost", so the /dummy and /register
+        // of a fresh app run went to the phone itself (the host was only
+        // set in startOscListening(), after the register send) and the
+        // Creator never learned our address.
+        oscClient.host = rwaCreatorIP
+        oscClient.port = 8000
+        // (The two "/dummy" warm-up messages that used to precede
+        // register served no purpose: the Creator has no /dummy handler
+        // and UDP needs no warm-up — removed.)
+
+        if !registered {
+            registered = true
+            if let adress = localAddress(routingTo: rwaCreatorIP) ?? getWiFiAddress() {
+                let message = F53OSCMessage(addressPattern: "/register", arguments: ["Gandalf", adress])
+                logger.info("OSC: registering with local address \(adress) (Creator at \(rwaCreatorIP))")
+                oscClient.send(message)
+                startOscListening()
+                coreLocationController?.locationManager.stopUpdatingLocation()
+            }
+        } else {
+            oscServer.stopListening()
+            registered = false
+            coreLocationController?.locationManager.startUpdatingLocation()
+        }
+    }
+
+    /// Local IPv4 address of the interface the kernel actually routes to
+    /// `host` — determined by connecting a UDP socket (connect() on UDP
+    /// sends no packets) and reading the chosen source address back with
+    /// getsockname(). Unlike the interface-name scan below, this is
+    /// correct on every topology (hotspot, bridge, USB, Wi-Fi): the
+    /// Creator's IP is known-good because file transfer already uses it.
+    func localAddress(routingTo host: String, port: UInt16 = 8000) -> String? {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        if fd < 0 { return nil }
+        defer { close(fd) }
+
+        var remote = sockaddr_in()
+        remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        remote.sin_family = sa_family_t(AF_INET)
+        remote.sin_port = port.bigEndian
+        // Numeric IPv4 only; a hostname (or garbage) falls through to the
+        // interface-scan fallback at the call site.
+        if inet_pton(AF_INET, host, &remote.sin_addr) != 1 { return nil }
+
+        let connected = withUnsafePointer(to: &remote) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connected != 0 { return nil }
+
+        var local = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let resolved = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        if resolved != 0 { return nil }
+
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var addr = local.sin_addr
+        if inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) == nil { return nil }
+        return String(cString: buffer)
+    }
+
+    /// Legacy fallback: first IPv4 on en0, else cellular (pdp_ip0). On
+    /// hotspot topologies this picked the public-facing cellular address,
+    /// which is why /register used to advertise the wrong IP (WP-3) —
+    /// prefer localAddress(routingTo:).
+    func getWiFiAddress() -> String? {
+        var address: String?
+
+        // Get list of all interfaces on the local machine:
+        var ifaddr: UnsafeMutablePointer<ifaddrs>? = nil
+        if getifaddrs(&ifaddr) == 0 {
+
+            // For each interface ...
+            var ptr = ifaddr
+            while ptr != nil {
+                let interface = ptr?.pointee
+
+                // Check for IPv4 interface:
+                let addrFamily = interface?.ifa_addr.pointee.sa_family
+                if addrFamily == UInt8(AF_INET) {
+
+                    // Check interface name:
+                    let name = String(cString: (interface?.ifa_name)!)
+                    if name == "en0" {
+                        // Convert interface address to a human readable string:
+                        var addr = interface?.ifa_addr.pointee
+                        var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        getnameinfo(&addr!, socklen_t((interface?.ifa_addr.pointee.sa_len)!),
+                                    &hostname, socklen_t(hostname.count),
+                                    nil, socklen_t(0), NI_NUMERICHOST)
+                        address = String(cString: hostname)
+                    }
+                    if address == nil {
+                        if name == "pdp_ip0" {
+                            var addr = interface?.ifa_addr.pointee
+                            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                            getnameinfo(&addr!, socklen_t((interface?.ifa_addr.pointee.sa_len)!),
+                                        &hostname, socklen_t(hostname.count),
+                                        nil, socklen_t(0), NI_NUMERICHOST)
+                            address = String(cString: hostname)
+                        }
+                    }
+                    logger.debug("My network address: \(String(describing: address)) (interface \(name))")
+                }
+                ptr = ptr?.pointee.ifa_next
+            }
+            freeifaddrs(ifaddr)
+        }
+
+        return address
     }
 }
 

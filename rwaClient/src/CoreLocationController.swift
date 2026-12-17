@@ -9,6 +9,15 @@
 import Foundation
 import CoreLocation
 
+// The phone's own GPS as telemetry sees it, set on every delivered fix;
+// also while the RTK tracker or the Creator drives the hero (only the hero
+// update below is gated). AppTelemetrySampler emits the continuous `phone`
+// gnss_fix stream from these; that stream deliberately runs alongside the
+// RTK headtracker's own fixes, so the two positioning systems can be
+// compared over the same walk (PROJECT-PLAN.md §4.3).
+var lastInternalLocation: CLLocation?
+var locationUpdatedAt: Date?
+
 class CoreLocationController:NSObject, CLLocationManagerDelegate{
 
     var locationManager:CLLocationManager = CLLocationManager()
@@ -22,44 +31,53 @@ class CoreLocationController:NSObject, CLLocationManagerDelegate{
     }
     
     func locationManager(_ manager: CLLocationManager, didChangeAuthorization status: CLAuthorizationStatus) {
-        print("didChangeAuthorizationStatus")
         
         switch status {
         case .notDetermined:
-            print(".NotDetermined")
+            logger.debug("CLAuthorizationStatus: .NotDetermined")
             locationManager.requestWhenInUseAuthorization()
             break
             
         case .authorizedAlways:
-            print(".Authorized")
+            logger.debug("CLAuthorizationStatus: .Authorized")
             self.locationManager.startUpdatingLocation()
             break
             
         case .denied:
-            print(".Denied")
+            logger.error("CLAuthorizationStatus: .Denied")
             break
             
         default:
-            print("Unhandled authorization status")
+            logger.error("CLAuthorizationStatus: Unhandled authorization status")
             break
         }
     }
     
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation])
     {
+        let location = locations.last! as CLLocation
+        // Telemetry sees every fix (see the globals above); only whether the
+        // fix drives the hero is decided below.
+        lastInternalLocation = location
+        locationUpdatedAt = Date()
+
         if(!registered)
         {
-            print("Update Location")
-            let location = locations.last! as CLLocation
+            // With RTK positioning selected and the headset assembly delivering,
+            // internal GPS stands by; it takes over automatically when the
+            // headset assembly goes quiet (fallback, see Settings tab).
+            if(useRtkGps) {
+                if let at = ubloxUpdatedAt, Date().timeIntervalSince(at) < PositioningPolicy.freshnessWindow {
+                    return
+                }
+            }
             hero.location = location
             hero.coordinates = location.coordinate
             hero.timeSinceLastGpsUpdate = 0.0
-            
+
             if(sendGPS2Creator)
             {
-                print("Send to Creator")
-                print (hero.coordinates.longitude)
-                print (hero.coordinates.latitude)
+                logger.debug("Sending to coordinates to Creator: (\(hero.coordinates.longitude), \(hero.coordinates.latitude)")
                 let message = F53OSCMessage(addressPattern: "/position", arguments: [Float32(hero.coordinates.longitude), Float32(hero.coordinates.latitude)])
                 oscClient.send(message)
             }

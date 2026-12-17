@@ -3,16 +3,14 @@
 	url = https://github.com/libpd/libpd.git
 [submodule "vas_library"]
 	path = vas_library
-	url = https://github.com/funkerresch/vas_library.git
-[submodule "pd-extra/pd"]
-	path = pd-extra/pd
-	url = https://github.com/pd-l2ork/pd.git
+	url = https://github.com/rnd-hsm-klassik/vas_library.git
+	branch = rwa-player-fixes
 [submodule "F53OSC"]
 	path = F53OSC
 	url = https://github.com/Figure53/F53OSC.git
 [submodule "libogg"]
 	path = libogg
-	url = git@github.com:gcp/libogg.git
+	url = https://github.com/gcp/libogg.git
 [submodule "vorbis"]
 	path = vorbis
-	url = git@github.com:xiph/vorbis.git
+	url = https://github.com/xiph/vorbis.git

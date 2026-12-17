@@ -19,14 +19,17 @@ var fullGamePath:String = String();
 var fullAssetPath:String = String();
 var defaultGame:String = String();
 
-class FirstViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, UITextFieldDelegate, PdListener {
+class FirstViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, PdListener {
 
     @IBOutlet var gameTable:UITableView!
-    @IBOutlet var motherIp: UITextField!
-    @IBOutlet var fetch: UIButton!
-    
+
     var rwaimport:RwaImport = RwaImport()
     var games:GameManager = GameManager()
+    let loadingSpinner = UIActivityIndicatorView(activityIndicatorStyle: .whiteLarge)
+    // The default game loads once per app run, deferred to the first
+    // didBecomeActive so launch (view setup, audio-session activation)
+    // finishes before the heavy load/connect automation starts.
+    var didAutoLoadDefaultGame = false
     
     func emptyDocumentsDirectory()
     {
@@ -34,10 +37,10 @@ class FirstViewController: UIViewController, UITableViewDelegate, UITableViewDat
             let fileURLs = try FileManager.default.contentsOfDirectory(at: documentsDirectory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
             for fileURL in fileURLs {
                 try FileManager.default.removeItem(at: fileURL)
-                print("remove " + fileURL.lastPathComponent )
+                logger.debug("removing \(fileURL.lastPathComponent)")
             }
         } catch  {
-            print(error)
+            logger.error("Failed to empty the documents directory: \(error)")
         }
     }
     
@@ -49,7 +52,7 @@ class FirstViewController: UIViewController, UITableViewDelegate, UITableViewDat
         {
             let destURL = documentsURL.appendingPathComponent("assets")
             FileManager.createDirectory(myDir: destURL)
-            print(destURL.relativePath)
+            logger.debug("created directory: \(destURL.relativePath)")
         }
     }
     
@@ -119,44 +122,101 @@ class FirstViewController: UIViewController, UITableViewDelegate, UITableViewDat
         }
     }
     
-    @IBAction func fetchGames(_ sender: UIButton)
+    // Wired to the "Fetch Games" bar button on the Games tab; the Creator IP
+    // (rwaCreatorIP) is set on the Settings tab.
+    @IBAction func fetchGames(_ sender: Any)
     {
         let alert = UIAlertController(title: "Fetch Games", message: "This will delete existing games on the device, are you sure?", preferredStyle: .alert)
 
         alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: "Default action"), style: .default, handler: { _ in
             self.emptyDocumentsDirectory();
-            print("Received update Games")
+            logger.info("Received update Games")
             self.games.clear()
             let remoteURL = URL(string: "http://"+rwaCreatorIP+":8088/allfiles.txt")!
             downloadManager.startDownload(url: remoteURL)
         }))
         
         alert.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: "Abort"), style: .default, handler: { _ in
-            print("Aborted")
+            logger.info("Aborted")
         }))
 
         self.present(alert, animated: true, completion: nil)
     }
     
-    func loadGameAndInitDynamicPatchers(game: String) {
-        let group = DispatchGroup()
-        group.enter()
-        
+    /// Loads a game without blocking the UI: a running game is stopped
+    /// first (the 10 ms tick must not read `scenes` mid-parse), the XML
+    /// parse runs on a background queue (pure Foundation), and the Pd
+    /// patcher work stays on the main thread — libpd calls are only ever
+    /// issued from there. The spinner over the games list animates during
+    /// the parse; `completion` runs on main after "Game Loaded" is posted.
+    ///
+    /// The stop is two-phase and asynchronous (master fade, then silent
+    /// teardown), so the load is queued on "Game Stopped": parsing must not
+    /// race the fading run, and initDynamicPatchers() must not close
+    /// patchers that are still completing their release protocol.
+    func loadGameAndInitDynamicPatchers(game: String, completion: (() -> Void)? = nil) {
+        loadingSpinner.startAnimating()
+        gameTable.isUserInteractionEnabled = false
+
+        // Hop through the runloop once so the spinner actually renders:
+        // merely touching `rwagameloop` below materializes the lazy global,
+        // which opens the ~170 static patchers synchronously on first use.
         DispatchQueue.main.async {
-            self.rwaimport.readRwa(game)
-            rwagameloop.initDynamicPatchers()
-            group.leave()
-        }
-        
-        group.notify(queue: .main) {
-            NotificationCenter.default.post(name: NSNotification.Name(rawValue: "Game Loaded"), object: nil)
+            let proceed = {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.rwaimport.readRwa(game)
+
+                    DispatchQueue.main.async {
+                        rwagameloop.initDynamicPatchers()
+                        self.loadingSpinner.stopAnimating()
+                        self.gameTable.isUserInteractionEnabled = true
+                        NotificationCenter.default.post(name: NSNotification.Name(rawValue: "Game Loaded"), object: nil)
+                        completion?()
+                    }
+                }
+            }
+
+            if rwagameloop.isRunning {
+                var observer: NSObjectProtocol?
+                observer = NotificationCenter.default.addObserver(forName: NSNotification.Name(rawValue: "Game Stopped"),
+                                                                  object: nil, queue: OperationQueue.main) { _ in
+                    if let observer = observer {
+                        NotificationCenter.default.removeObserver(observer)
+                    }
+                    proceed()
+                }
+                NotificationCenter.default.post(name: NSNotification.Name(rawValue: "Stop Game"), object: nil)
+            }
+            else {
+                proceed()
+            }
         }
     }
     
+    /// The storyboard hardcodes literal white for this scene's view and
+    /// table (and 80% alpha on the table, which only ever muddied it against
+    /// that white). Static colors do not follow light/dark, so the area
+    /// behind the navigation bar and tab bar stayed white in dark mode.
+    /// Swapped for adaptive system colors in code — the storyboard is
+    /// legacy scaffolding we do not edit (see CLAUDE.md).
+    private func applyAdaptiveColors() {
+        view.backgroundColor = .systemBackground
+        gameTable.backgroundColor = .systemBackground
+        gameTable.alpha = 1.0
+        // The storyboard's "Default Game" caption (no outlet, only label
+        // directly in this view) is obsolete since the default-game switch
+        // moved to Settings. Hide it.
+        for label in view.subviews.compactMap({ $0 as? UILabel }) {
+            label.isHidden = true
+        }
+    }
+
     override func viewDidLoad()
     {
         super.viewDidLoad()
-        
+
+        applyAdaptiveColors()
+
         NotificationCenter.default.addObserver(self, selector: #selector(self.nameOfFunction), name: NSNotification.Name(rawValue: "receivedGameList"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.updateGamesList), name: NSNotification.Name(rawValue: "receivedGame"), object: nil)
         
@@ -168,18 +228,56 @@ class FirstViewController: UIViewController, UITableViewDelegate, UITableViewDat
         
         hero.coordinates.latitude = 47.5546492;
         hero.coordinates.longitude = 7.5594406;
-        
-        if defaultGame != "" {
-            print(games.rwaGames[0].path)
-            print(games.rwaGames[0].name)
-            print(defaultGame)
-            let dir = (defaultGame as NSString).deletingLastPathComponent
-            fullAssetPath = dir + "/" + "assets"
-            loadGameAndInitDynamicPatchers(game: defaultGame)
-            currentGame = defaultGame
-            if let tabBarController = self.tabBarController {
-                tabBarController.selectedIndex = 1
+
+        loadingSpinner.hidesWhenStopped = true
+        loadingSpinner.color = .label
+        loadingSpinner.center = view.center
+        loadingSpinner.autoresizingMask = [.flexibleTopMargin, .flexibleBottomMargin,
+                                           .flexibleLeftMargin, .flexibleRightMargin]
+        view.addSubview(loadingSpinner)
+
+        NotificationCenter.default.addObserver(self, selector: #selector(self.autoLoadDefaultGame),
+                                               name: NSNotification.Name.UIApplicationDidBecomeActive,
+                                               object: nil)
+    }
+
+    @objc func autoLoadDefaultGame() {
+        if didAutoLoadDefaultGame || defaultGame == "" {
+            return
+        }
+        didAutoLoadDefaultGame = true
+        logger.debug("Default game: \(defaultGame)")
+
+        // Stored Documents-relative; resolve against the *current*
+        // container. Legacy installs stored the absolute path, whose
+        // container UUID changes on every app update — strip it down to
+        // the relative part and migrate the stored value.
+        var relativeGame = defaultGame
+        if relativeGame.hasPrefix("/"),
+           let range = relativeGame.range(of: "/Documents/") {
+            relativeGame = String(relativeGame[range.upperBound...])
+        }
+        let documentsPath = FileManager.default.urls(for: .documentDirectory,
+                                                     in: .userDomainMask)[0].relativePath
+        let gamePath = documentsPath + "/" + relativeGame
+
+        if FileManager.default.fileExists(atPath: gamePath) {
+            if relativeGame != defaultGame {
+                defaultGame = relativeGame
+                UserDefaults.standard.set(relativeGame, forKey: defaultsKeys.defaultGame)
+                logger.info("Migrated default game to Documents-relative path: \(relativeGame)")
             }
+            let dir = (gamePath as NSString).deletingLastPathComponent
+            fullAssetPath = dir + "/" + "assets"
+            currentGame = gamePath
+            loadGameAndInitDynamicPatchers(game: gamePath) { [weak self] in
+                self?.tabBarController?.selectedIndex = 1
+            }
+        }
+        else {
+            // Stay on the Games list instead of showing a phantom title
+            // over an empty scene list ("Start does nothing").
+            logger.error("Default game not found, skipping auto-load: \(gamePath)")
         }
     }
     
@@ -198,90 +296,47 @@ class FirstViewController: UIViewController, UITableViewDelegate, UITableViewDat
     {
         return games.rwaGames.count
     }
-    
-    @objc func switchChanged(_ sender : UISwitch!)
-    {
-        let defaults = UserDefaults.standard
-        if(sender.isOn) {
-            defaultGame = sender.layer.name!
-            print(defaultGame)
-            defaults.set(defaultGame, forKey: defaultsKeys.defaultGame)
-        }
-        else {
-            defaultGame = ""
-            defaults.set("", forKey: defaultsKeys.defaultGame)
-        }
-        
-        for cell in gameTable.visibleCells
-        {
-            if let defaultSwitch = cell.accessoryView as? UISwitch {
-                if defaultSwitch != sender {
-                    defaultSwitch.isOn = false
-                }
-            }
-        }
-    }
-    
+
+    // The "set default game" switch moved to Settings > Soundwalk >
+    // Default game; the list is selection-only now. A checkmark
+    // marks the current default game.
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell
     {
         let cell: UITableViewCell = UITableViewCell(style: UITableViewCellStyle.subtitle, reuseIdentifier: "Default")
-        let switchView = UISwitch(frame: .zero)
         cell.textLabel!.text = games.rwaGames[indexPath.row].name
+        // Kept populated but hidden: the second line is reserved for game
+        // metadata later; the absolute Documents path it holds today is
+        // operator noise (and selection reads the model, not this label).
         cell.detailTextLabel!.text = games.rwaGames[indexPath.row].path
-        switchView.tag = indexPath.row // for detect which row switch Changed
-        switchView.layer.name =  cell.detailTextLabel!.text! + "/" + cell.textLabel!.text!
-        
-        if(defaultGame == switchView.layer.name) {
-            switchView.setOn(true, animated: true)
-        }
-        else {
-            switchView.setOn(false, animated: true)
-        }
-        
-        switchView.addTarget(self, action: #selector(self.switchChanged(_:)), for: .valueChanged)
-        cell.accessoryView = switchView
+        cell.detailTextLabel!.isHidden = true
+        cell.accessoryType = (defaultGame == games.rwaGames[indexPath.row].name)
+            ? .checkmark : .none
         return cell;
     }
-    
+
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath)
     {
-        let cell = tableView.cellForRow(at: indexPath)
-        currentGame = (cell?.textLabel?.text)!
-        
+        // Read from the model, not the cell labels. The detail label is
+        // hidden today and will carry metadata later.
+        let game = games.rwaGames[indexPath.row]
+        currentGame = game.name
+
         let comps = currentGame.components(separatedBy: "/")
         if(comps.count > 1) {
-            fullAssetPath = (cell?.detailTextLabel?.text)! + "/" + comps[0] + "/assets"
+            fullAssetPath = game.path + "/" + comps[0] + "/assets"
         }
         else {
-            fullAssetPath = (cell?.detailTextLabel?.text)! + "/" + "assets"
+            fullAssetPath = game.path + "/" + "assets"
             gameIsInDocumentsFolder = true;
         }
-        
-        fullGamePath =  (cell?.detailTextLabel?.text)! + "/" + currentGame
 
-        print(fullGamePath)
-        print(fullAssetPath)
-      
-        loadGameAndInitDynamicPatchers(game: fullGamePath)
-        
-        if(tabBarController != nil) {
-            tabBarController?.selectedIndex = 1 }
-    }
-    
-    func textFieldShouldReturn(_ textField: UITextField) -> Bool
-    {
-        textField.resignFirstResponder();
-        let defaults = UserDefaults.standard
-        rwaCreatorIP = motherIp.text!
-        defaults.set(motherIp.text, forKey: defaultsKeys.rwaCreatorIP)
-        sendDummyOscMessage();
-        sendDummyOscMessage();
-        return true;
-    }
-    
-    func textFieldShouldBeginEditing(_ textField: UITextField) -> Bool
-    {
-        return true
+        fullGamePath = game.path + "/" + currentGame
+
+        logger.info("loading game: \(fullGamePath)")
+        logger.info("loading assets folder: \(fullAssetPath)")
+
+        loadGameAndInitDynamicPatchers(game: fullGamePath) { [weak self] in
+            self?.tabBarController?.selectedIndex = 1
+        }
     }
 }
-

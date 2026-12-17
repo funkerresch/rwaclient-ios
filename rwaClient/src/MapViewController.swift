@@ -13,6 +13,13 @@ import MapKit
 //var annotation = AttractionAnnotation(coordinate: CLLocationCoordinate2D(latitude: 0, longitude: 0),title: "UBLOX",subtitle: "", type: AttractionType.misc)
 //var london = MKPointAnnotation()
 
+/// The position actually driving the walk (hero.coordinates): RTK tracker
+/// when active, internal GPS otherwise. Deliberately shown *alongside* the
+/// system blue dot, which is always pure CoreLocation and cannot be fed RTK
+/// data — the gap between marker and dot is the live RTK-vs-internal-GPS
+/// divergence, visible on site.
+class HeroAnnotation: MKPointAnnotation {}
+
 extension MapViewController {
     
     func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -47,6 +54,17 @@ extension MapViewController {
                 return nil
             }
             
+        if annotation is HeroAnnotation {
+            let identifier = "hero"
+            let view = (mapView.dequeueReusableAnnotationView(withIdentifier: identifier) as? MKMarkerAnnotationView)
+                ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: identifier)
+            view.annotation = annotation
+            view.glyphImage = UIImage(systemName: "figure.walk")
+            view.markerTintColor = MapViewController.heroTint()
+            view.displayPriority = .required
+            return view
+        }
+
         guard annotation is MKPointAnnotation else { return nil }
 
             let identifier = "Annotation"
@@ -188,6 +206,33 @@ class MapViewController: UIViewController, MKMapViewDelegate
     @IBOutlet var mapView: MKMapView!
     @IBOutlet var currentScene: UITextField!
     @IBOutlet var currentState: UITextField!
+
+    private let heroAnnotation = HeroAnnotation()
+    private var heroMarkerTimer: Timer?
+
+    /// Green only while the tracker's position is RTK-corrected (float or
+    /// fixed); a tracker position without corrections is no better than the
+    /// phone's and gets the same orange.
+    private static func heroTint() -> UIColor {
+        return (PositioningPolicy.trackerFixQuality()?.isRtk ?? false) ? .systemGreen : .systemOrange
+    }
+
+    /// Follow hero.coordinates at 1 Hz and re-tint on source changes. Also
+    /// re-adds the marker after redraw(), which clears all annotations.
+    @objc private func updateHeroMarker() {
+        heroAnnotation.coordinate = hero.coordinates
+        if let quality = PositioningPolicy.trackerFixQuality() {
+            heroAnnotation.title = quality.label
+        } else {
+            heroAnnotation.title = registered ? "OSC" : "GPS"
+        }
+        if !mapView.annotations.contains(where: { $0 === heroAnnotation }) {
+            mapView.addAnnotation(heroAnnotation)
+        }
+        if let view = mapView.view(for: heroAnnotation) as? MKMarkerAnnotationView {
+            view.markerTintColor = MapViewController.heroTint()
+        }
+    }
     
     @objc func redraw() {
         let overlays = mapView.overlays
@@ -198,7 +243,7 @@ class MapViewController: UIViewController, MKMapViewDelegate
             drawScene(scene)
         }
         mapView.setNeedsDisplay();
-        print("REDRAW MAP")
+        logger.debug("REDRAW MAP")
     }
     
     @objc func updateScene() {
@@ -220,13 +265,84 @@ class MapViewController: UIViewController, MKMapViewDelegate
         
     }
     
+    /// The scene/state fields are read-only status displays over the map:
+    /// scene and state are driven by GPS, so there is nothing to edit here.
+    /// Adaptive system colors keep them legible in light and dark mode.
+    private func styleStatusField(_ field: UITextField) {
+        field.isUserInteractionEnabled = false  // no keyboard, taps reach the map
+        field.borderStyle = .none
+        field.layer.cornerRadius = 8
+        field.layer.masksToBounds = true
+        field.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.85)
+        field.textColor = .label
+        field.textAlignment = .center
+        field.font = UIFont.preferredFont(forTextStyle: .subheadline)
+    }
+
+    /// Lays out the map in code, replacing the storyboard's constraints.
+    /// Those were over-constrained: the map was pinned to the deprecated
+    /// top/bottomLayoutGuides *and* to the superview's centerY at the same
+    /// time, which cannot all hold. Auto Layout resolved the conflict by
+    /// breaking one of them, and centering against the full view (tab bar
+    /// included) pushed the map's bottom edge down behind the tab bar.
+    /// The storyboard also carried the bottom constraint twice, and its
+    /// 27pt gap above the tab bar served no purpose. Anchoring to the safe
+    /// area instead makes the map end exactly where the tab bar starts.
+    private func layoutMapView() {
+        let obsolete = view.constraints.filter {
+            $0.firstItem === mapView || $0.secondItem === mapView
+        }
+        NSLayoutConstraint.deactivate(obsolete)
+
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            mapView.topAnchor.constraint(equalTo: guide.topAnchor),
+            mapView.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
+            // Full-bleed horizontally; the status pills above use the safe
+            // area, so nothing lands under a landscape notch.
+            mapView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            mapView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
+    /// Lays out the two status fields in code, replacing the storyboard's
+    /// constraints: those anchored the fields to the deprecated
+    /// topLayoutGuide and — presumably by accident — made their width
+    /// proportional to the superview's *height*, which oversized them on
+    /// tall devices. Two equal-width pills sharing the top of the map.
+    private func layoutStatusFields() {
+        let obsolete = view.constraints.filter {
+            $0.firstItem === currentScene || $0.secondItem === currentScene ||
+            $0.firstItem === currentState || $0.secondItem === currentState
+        }
+        NSLayoutConstraint.deactivate(obsolete)
+
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            currentScene.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
+            currentScene.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
+            currentState.topAnchor.constraint(equalTo: currentScene.topAnchor),
+            currentState.leadingAnchor.constraint(equalTo: currentScene.trailingAnchor, constant: 8),
+            currentState.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
+            currentState.widthAnchor.constraint(equalTo: currentScene.widthAnchor)
+        ])
+    }
+
     override func viewDidLoad() {
-        
+
         NotificationCenter.default.addObserver(self, selector: #selector(self.redraw), name: NSNotification.Name(rawValue: "Redraw Map"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.updateScene), name: NSNotification.Name(rawValue: "Update Scene"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(self.updateState), name: NSNotification.Name(rawValue: "Update State"), object: nil)
         super.viewDidLoad()
         mapView.delegate = self
+        // The storyboard bakes in literal white here, which stayed white in
+        // dark mode behind the status bar and tab bar. The map itself covers
+        // the safe area; this is what shows in the strips around it.
+        view.backgroundColor = .systemBackground
+        layoutMapView()
+        styleStatusField(currentScene)
+        styleStatusField(currentState)
+        layoutStatusFields()
         if(scenes.isEmpty) {
             mapView.setCenterCoordinate(hero.coordinates, withZoomLevel: 15, animated: true);
           }
@@ -237,6 +353,12 @@ class MapViewController: UIViewController, MKMapViewDelegate
         mapView.showsScale = true;
         mapView.showsUserLocation = true;
         mapView.showAnnotations(mapView.annotations, animated: true)
+        updateScene()
+
+        updateHeroMarker()
+        heroMarkerTimer = Timer.scheduledTimer(timeInterval: 1.0, target: self,
+                                               selector: #selector(updateHeroMarker),
+                                               userInfo: nil, repeats: true)
     }
     
     func drawRwaArea(area: RwaArea) {

@@ -24,113 +24,108 @@ class RwaImport:NSObject, XMLParserDelegate
     var readChannelCoordinates:Bool = false;
     var currentChannelCoordinate: CLLocationCoordinate2D = CLLocationCoordinate2D();
     var currentCorner: CLLocationCoordinate2D = CLLocationCoordinate2D();
-    
+    // Text of the element being parsed. XMLParser delivers character data in
+    // chunks and splits at every entity reference ("A&amp;B" arrives as "A",
+    // "&", "B"), so text is accumulated here and applied in didEndElement.
+    private var textBuffer = ""
+
     func readRwa(_ name:String)
     {
         scenes.removeAll()
        // let parts = name.components(separatedBy: ".")
        // let filename = parts.first!.decomposedStringWithCanonicalMapping
-        print(name)
+        logger.info("Importing \(name)")
         
       //  let rwaGamePath = Bundle.main.path(forResource: filename, ofType: "rwa")
         rwaGameFile = URL(fileURLWithPath: name)
         xmlParser = XMLParser(contentsOf: rwaGameFile!)
-        xmlParser!.delegate = self
-        xmlParser!.parse()
-        
+        guard let parser = xmlParser else {
+            logger.error("Import FAILED, file missing or unreadable: \(name)")
+            return
+        }
+        parser.delegate = self
+        if !parser.parse() {
+            // scenes may be empty or partial now; the game will not start.
+            logger.error("Import FAILED for \(name): \(parser.parserError?.localizedDescription ?? "unknown parser error")")
+        }
+
         hero.loadGameScript()
     }
-    
+
     func parser(_ parser: XMLParser, foundCharacters string: String)
     {
-        if(string.isEmptyOrWhitespace()) {
-            return }
-        
-        if(currentElement == "requiredstate")
-        {
-            statePtr?.requiredStates.append(string)
-            //print("Found requiredState \(string)")
-        }
-        
-        if(currentElement == "nextstate")
-        {
-            statePtr?.nextState = string
-            //print("Found nextstate \(string) \(string.characters.count)")
-        }
-        
-        if(currentElement == "nextscene")
-        {
-            statePtr?.nextScene = string
-            //print("Found nextscene \(string)")
-        }
-        
-        if(currentElement == "hintstate")
-        {
-            statePtr?.hintState = string
-            //print("Found hintstate \(string)")
-        }
-        
-        if( (currentElement == "lon") && readPolygonCorners)
-        {
-            let lon:Double = Double(string)!;
-            currentCorner.longitude = lon
-            // var latd:Double = Double(lat)!
-        }
-        
-        if( (currentElement == "lat") && readPolygonCorners)
-        {
-            let lat:Double = Double(string)!;
-            currentCorner.latitude = lat
-            areaPtr?.corners!.append(currentCorner)
+        textBuffer += string
+    }
 
-        }
-        
-        if( (currentElement == "lon") && readExitOffsetCorners)
-        {
-            let lon:Double = Double(string)!;
-            currentCorner.longitude = lon
-            // var latd:Double = Double(lat)!
-        }
-        
-        if( (currentElement == "lat") && readExitOffsetCorners)
-        {
-            let lat:Double = Double(string)!;
-            currentCorner.latitude = lat
-            areaPtr?.exitOffsetCorners!.append(currentCorner)
-            print("Read Exit Offset Corner");
-            
-        }
-    }
-    
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        
+
+        let text = textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        textBuffer = ""
         currentElement = ""
-        if(elementName == "corners")
+
+        switch elementName
         {
+        case "requiredstate":
+            if(!text.isEmpty) {
+                statePtr?.requiredStates.append(text)
+                //print("Found requiredState \(string)")
+            }
+
+        case "nextstate":
+            statePtr?.nextState = text
+            //print("Found nextstate \(string) \(string.characters.count)")
+
+        case "nextscene":
+            statePtr?.nextScene = text
+            //print("Found nextscene \(string)")
+
+        case "hintstate":
+            statePtr?.hintState = text
+            //print("Found hintstate \(string)")
+
+        case "lon":
+            if(readPolygonCorners || readExitOffsetCorners) {
+                currentCorner.longitude = Double(text)!
+            }
+
+        case "lat":
+            if(readPolygonCorners)
+            {
+                currentCorner.latitude = Double(text)!
+                areaPtr?.corners!.append(currentCorner)
+            }
+            else if(readExitOffsetCorners)
+            {
+                currentCorner.latitude = Double(text)!
+                areaPtr?.exitOffsetCorners!.append(currentCorner)
+                logger.debug("Read Exit Offset Corner");
+            }
+
+        case "corners":
             readPolygonCorners = false;
-        }
-        
-        if(elementName == "exitoffsetcorners")
-        {
+
+        case "exitoffsetcorners":
             readExitOffsetCorners = false;
-        }
-        
-        if(elementName == "channelpositions")
-        {
+
+        case "channelpositions":
             readChannelCoordinates = false;
+
+        default:
+            break
         }
     }
-    
+
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String : String])
     {
         var attributeDict = attributeDict
         currentElement = elementName
-        
+        textBuffer = ""
+
         if(elementName == "scene")
         {
             let newScene = RwaScene(name:"")
-            print("Element's name is \(elementName)")
             let sceneName = attributeDict.removeValue(forKey: "name")
+            logger.debug("Importing scene '\(sceneName ?? "<no name>")'")
             let lat = attributeDict.removeValue(forKey: "lat")!
             let lon = attributeDict.removeValue(forKey: "lon")!
             let level = attributeDict.removeValue(forKey: "level")!
@@ -145,6 +140,15 @@ class RwaImport:NSObject, XMLParserDelegate
             newScene.coordinates.latitude = Double(lat)!
             newScene.coordinates.longitude = Double(lon)!
             newScene.minStayTime = Double(minStayTime)!
+
+            newScene.radius = Double(attributeDict.removeValue(forKey: "radius")!)!
+            newScene.width = Double(attributeDict.removeValue(forKey: "width")!)!
+            newScene.height = Double(attributeDict.removeValue(forKey: "height")!)!
+            newScene.exitOffset = Double(attributeDict.removeValue(forKey: "exitoffset")!)!
+            // optional (older files): hierarchical gain, linear, default 1
+            if let gain = attributeDict.removeValue(forKey: "gain"), let value = Double(gain) {
+                newScene.gain = value
+            }
             
             scenes.append(newScene)
             scenePtr = newScene;
@@ -176,6 +180,10 @@ class RwaImport:NSObject, XMLParserDelegate
             newState.leaveOnlyAfterAssetsFinish = (leaveOnlyAfterAssetFinish?.toBool())!
             newState.timeOut = Double(timeOut!)!
             newState.minStayTime = Double(minStayTime!)!
+            // optional (older files): hierarchical gain, linear, default 1
+            if let gain = attributeDict.removeValue(forKey: "gain"), let value = Double(gain) {
+                newState.gain = value
+            }
             if(Int(stateType!) == RWASTATETYPE_BACKGROUND)
             {
                 scenePtr?.backgroundState = newState
@@ -245,6 +253,9 @@ class RwaImport:NSObject, XMLParserDelegate
             let height = attributeDict.removeValue(forKey: "height")!
             statePtr?.height = Double(height)!
             
+            // RWA Creator does not export an enterOffset, and has no GUI for it,
+            // only commented-out calls to not implemented functions setEnterOffset()
+            // instead, the Player has an enterOffset hardcoded in RwaArea.enterOffset!
 //            let enterOffset = attributeDict.removeValue(forKey: "enteroffset")!
 //            statePtr?.enterOffset = Double(enterOffset)!
             
